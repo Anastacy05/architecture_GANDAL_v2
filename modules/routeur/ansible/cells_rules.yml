@@ -1,0 +1,39 @@
+---
+# ACL pfSense des cellules (Traffic, VPN...), incluses par playbook.yml (PHASE 8, ligne commentee).
+#
+# Ce fichier est VIDE tant qu'aucune cellule n'a livre ses regles. Il est inclus dans le calcul de
+# declenchement de Terraform (modules/routeur/main.tf) : le remplir relance la configuration des routeurs.
+#
+# Modele (decommenter et adapter ; les alias et les interfaces viennent de playbook.yml) :
+#
+# --- Cellule Traffic -----------------------------------------------------------------------------
+# - name: Traffic - alias des sondes
+#   pfsensible.core.pfsense_alias:
+#     name: TRAFFIC_PROBES
+#     type: host
+#     address: "10.30.7.11 10.30.7.12"
+#     descr: "Sondes de la cellule Traffic"
+#     state: present
+#
+# - name: Traffic - autoriser la collecte depuis les sondes
+#   pfsensible.core.pfsense_rule:
+#     name: "allow TRAFFIC probes -> all"
+#     action: pass
+#     interface: "TRAFFIC"          # description de l'interface pfSense (= name du vnet)
+#     ipprotocol: inet
+#     protocol: any
+#     source: TRAFFIC_PROBES
+#     destination: any
+#     state: present
+#
+# --- Cellule VPN ---------------------------------------------------------------------------------
+# - name: VPN - WireGuard / OpenVPN entrant sur la DMZ VPN
+#   pfsensible.core.pfsense_rule:
+#     name: "allow VPN clients -> DMZ"
+#     action: pass
+#     interface: "DMZ VPN"
+#     ipprotocol: inet
+#     protocol: udp
+#     source: any
+#     destination: "10.30.8.0/24:51820"
+#     state: present

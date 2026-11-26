@@ -1,0 +1,310 @@
+---
+- name: Configuration pfSense avec DHCP Relay
+  hosts: pfsense
+  gather_facts: false
+
+  vars:
+    ansible_python_interpreter: /usr/local/bin/python3.11
+    # Mot de passe du routeur (2e saut du rebond) : lu dans l'environnement, jamais dans l'inventaire.
+    # sshpass est impose : depuis ansible-core 2.19 le mecanisme par defaut (ssh_askpass) fait heriter la
+    # variable SSH_ASKPASS au ssh du rebond, qui enverrait ce mot de passe au bastion.
+    ansible_ssh_pass: "{{ lookup('env', 'ROUTER_SSH_PASSWORD') }}"
+    ansible_ssh_password_mechanism: sshpass
+    # Liste des pattes de CE routeur (name, role, mac, ip, prefix), passée par
+    # Terraform via des variables d'environnement
+    vnet_configs: "{{ lookup('env', 'VNET_CONFIGS_JSON') | from_json }}"
+    dhcp_server_ip: "{{ lookup('env', 'DHCP_SERVER_IP') }}"
+    dns_servers: "{{ lookup('env', 'DNS_SERVERS') }}"
+    # pfsync, passerelle par defaut (bastion)
+    system_config: "{{ lookup('env', 'SYSTEM_CONFIG_JSON') | from_json }}"
+    # "Internet" = tout l'espace IPv4 public (complement de RFC1918, CGNAT, loopback, link-local, multicast/reserve).
+    # Alias positif : evite l'inversion de match, ambigue avec les sous-reseaux d'interface.
+    internet_nets:
+      - "1.0.0.0/8"
+      - "2.0.0.0/7"
+      - "4.0.0.0/6"
+      - "8.0.0.0/7"
+      - "11.0.0.0/8"
+      - "12.0.0.0/6"
+      - "16.0.0.0/4"
+      - "32.0.0.0/3"
+      - "64.0.0.0/3"
+      - "96.0.0.0/6"
+      - "100.0.0.0/10"
+      - "100.128.0.0/9"
+      - "101.0.0.0/8"
+      - "102.0.0.0/7"
+      - "104.0.0.0/5"
+      - "112.0.0.0/5"
+      - "120.0.0.0/6"
+      - "124.0.0.0/7"
+      - "126.0.0.0/8"
+      - "128.0.0.0/3"
+      - "160.0.0.0/5"
+      - "168.0.0.0/8"
+      - "169.0.0.0/9"
+      - "169.128.0.0/10"
+      - "169.192.0.0/11"
+      - "169.224.0.0/12"
+      - "169.240.0.0/13"
+      - "169.248.0.0/14"
+      - "169.252.0.0/15"
+      - "169.255.0.0/16"
+      - "170.0.0.0/7"
+      - "172.0.0.0/12"
+      - "172.32.0.0/11"
+      - "172.64.0.0/10"
+      - "172.128.0.0/9"
+      - "173.0.0.0/8"
+      - "174.0.0.0/7"
+      - "176.0.0.0/4"
+      - "192.0.0.0/9"
+      - "192.128.0.0/11"
+      - "192.160.0.0/13"
+      - "192.169.0.0/16"
+      - "192.170.0.0/15"
+      - "192.172.0.0/14"
+      - "192.176.0.0/12"
+      - "192.192.0.0/10"
+      - "193.0.0.0/8"
+      - "194.0.0.0/7"
+      - "196.0.0.0/6"
+      - "200.0.0.0/5"
+      - "208.0.0.0/4"
+
+  tasks:
+    # --- PHASE 0 : attendre que pfSense soit joignable (via le bastion) ---
+    # Au 1er démarrage, il obtient son IP sur GESTION du DHCP du bastion UNIQUE (emilia) : ça prend un moment
+    - name: Attendre la connexion SSH
+      ansible.builtin.wait_for_connection:
+        delay: 10
+        timeout: 900
+
+    # Les modules pfsensible modifient /cf/conf/config.xml : ils doivent tourner en root (pfSense n'a pas
+    # sudo par defaut, donc pas de become). Le compte « admin » est verrouille sur le menu console de
+    # pfSense ; « root » est le meme compte (meme mot de passe que l'admin de l'interface web).
+    - name: Verifier que le compte SSH est root (uid 0)
+      ansible.builtin.raw: id -u
+      register: ssh_uid
+      changed_when: false
+
+    - name: Arreter tout de suite si le compte n'est pas root
+      ansible.builtin.assert:
+        that: (ssh_uid.stdout | trim) == '0'
+        fail_msg: >-
+          Connecte en tant que {{ ansible_user }} (uid {{ ssh_uid.stdout | trim }}) : les modules pfSense exigent
+          root. Utiliser TF_VAR_router_ssh_user=root (mot de passe = celui de l'admin web de PfSense-Template-Base ;
+          mot de passe d'usine : pfsense, pas admin).
+        success_msg: "SSH OK : {{ ansible_user }} (uid 0)"
+
+    # --- PHASE 1 : Découverte des interfaces ---
+    - name: Découvrir interfaces et MAC
+      ansible.builtin.shell: |
+        ifconfig -a | grep -E '^[a-z]|ether' | paste - - | awk '{print $1, $NF}' | sed 's/://g'
+      register: ifconfig_output
+      changed_when: false
+
+    - name: Construire mapping MAC -> Interface
+      ansible.builtin.set_fact:
+        mac_to_interface: >-
+          {{
+            dict(
+              ifconfig_output.stdout_lines | map('split') | map(attribute=1)
+              | zip(
+                  ifconfig_output.stdout_lines | map('split') | map(attribute=0)
+                )
+            )
+          }}
+
+    # --- PHASE 2 : DÉSACTIVER tous les serveurs DHCP natifs ---
+    - name: Désactiver le serveur DHCP natif sur toutes les interfaces
+      ansible.builtin.shell: |
+        pfSsh.php playback disabledhcpd
+      register: disable_dhcp
+      changed_when: true
+
+    # --- PHASE 3 : Configurer les interfaces ---
+    - name: Configurer IP statiques sur les VNETs
+      pfsensible.core.pfsense_interface:
+        interface: "{{ mac_to_interface[item.mac | replace(':', '') | lower] }}"
+        descr: "{{ item.iface }}"
+        mtu: "{{ item.mtu }}"
+        enable: true
+        ipv4_type: static
+        ipv4_address: "{{ item.ip }}"
+        ipv4_prefixlen: "{{ item.prefix }}"
+      loop: "{{ vnet_configs }}"
+
+    # --- PHASE 4 : DHCP Relay (tous les vnets qui ont un pool Kea, dont IAAS) ---
+    - name: Générer le script PHP du relay
+      ansible.builtin.template:
+        src: templates/enable_dhcp_relay.php.j2
+        dest: /tmp/enable_dhcp_relay.php
+        mode: '0644'
+
+    - name: Exécuter activation du relay
+      ansible.builtin.shell: |
+        php -f /tmp/enable_dhcp_relay.php
+      register: relay_result
+      changed_when: true
+
+    # --- PHASE 5 : pfsync, NAT sortant, passerelle par defaut ---
+    # pfsync : les 3 routeurs partagent leur table d'etats (multicast sur le vnet pfsync). Un echange
+    # qui sort par un routeur et revient par un autre y retrouve son etat au lieu d'etre rejete.
+    - name: Générer le script PHP système (pfsync, NAT sortant)
+      ansible.builtin.template:
+        src: templates/configure_router_system.php.j2
+        dest: /tmp/configure_router_system.php
+        mode: '0644'
+
+    - name: Activer pfsync et désactiver le NAT sortant (le bastion fait le NAT)
+      ansible.builtin.shell: |
+        php -f /tmp/configure_router_system.php
+      register: system_result
+      changed_when: true
+
+    - name: Passerelle BASTION (sortie Internet)
+      pfsensible.core.pfsense_gateway:
+        name: BASTION
+        interface: "{{ system_config.gestion_iface }}"
+        ipprotocol: inet
+        gateway: "{{ system_config.bastion_ip }}"
+        descr: "Bastion (NAT vers Internet)"
+        state: present
+
+    # pfsense_gateway n'a pas de parametre « defaultgw » : la passerelle par defaut a son propre module
+    - name: Passerelle par défaut = bastion
+      pfsensible.core.pfsense_default_gateway:
+        gateway: BASTION
+        ipprotocol: inet
+
+    # --- PHASE 6 : Règles de pare-feu ---
+    # pfSense filtre à l'ENTRÉE de chaque interface et bloque par défaut :
+    # on n'ajoute donc que des règles "pass", une par flux autorisé.
+    - name: Autoriser TCP du vnet gestion vers le routeur (Ansible via le bastion + administration)
+      pfsensible.core.pfsense_rule:
+        name: "allow gestion tcp to routeur {{ item.name }}"
+        action: pass
+        interface: "{{ item.iface }}"
+        ipprotocol: inet
+        protocol: tcp
+        source: "{{ item.net }}"
+        destination: "{{ item.ip }}"
+        state: present
+      loop: "{{ vnet_configs | selectattr('role', 'equalto', 'gestion') | list }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    # Les VM qui utilisent le script de bascule testent leurs routeurs par ping :
+    # sans cette règle, pfSense bloque le ping vers sa propre IP et tous les routeurs paraissent morts.
+    - name: Ping des routeurs depuis les vnets dont les VM utilisent le failover
+      pfsensible.core.pfsense_rule:
+        name: "allow ping routeur {{ item.name }}"
+        action: pass
+        interface: "{{ item.iface }}"
+        ipprotocol: inet
+        protocol: icmp
+        source: "{{ item.net }}"
+        destination: "{{ item.ip }}"
+        state: present
+      loop: "{{ vnet_configs | selectattr('ping') | list }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    # Alias
+    - name: Alias des serveurs DNS
+      pfsensible.core.pfsense_alias:
+        name: DNS_SERVERS
+        type: host
+        address: "{{ dns_servers | replace(',', ' ') }}"
+        descr: "svc-net : DNS master + slaves"
+        state: present
+
+    - name: Alias des serveurs DHCP
+      pfsensible.core.pfsense_alias:
+        name: DHCP_SERVERS
+        type: host
+        address: "{{ dhcp_server_ip | replace(',', ' ') }}"
+        descr: "svc-net : DHCP Kea (primary, standby, backup)"
+        state: present
+
+    - name: Alias Internet (espace IPv4 public)
+      pfsensible.core.pfsense_alias:
+        name: INTERNET_NETS
+        type: network
+        address: "{{ internet_nets }}"
+        descr: "IPv4 publique (hors RFC1918 et plages speciales)"
+        state: present
+
+    # Internet : tous les vnets, via la passerelle par defaut (bastion) ; le retour passe par pfsync
+    - name: Tous les vnets vers Internet (via le bastion)
+      pfsensible.core.pfsense_rule:
+        name: "allow {{ item.name }} -> Internet"
+        action: pass
+        interface: "{{ item.iface }}"
+        ipprotocol: inet
+        protocol: any
+        source: "{{ item.net }}"
+        destination: INTERNET_NETS
+        state: present
+      loop: "{{ vnet_configs }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    # Reponses DHCP : le relais (pfSense) envoie la requete depuis sa propre IP, mais Kea repond
+    # a l'IP de relais (giaddr) : ce n'est donc pas la meme paire d'adresses, l'etat ne la couvre pas.
+    # 1) la reponse arrive sur le vnet du client, par un autre routeur que celui du relais
+    - name: Reponses DHCP des Kea vers les relais, a l'arrivee sur chaque vnet relaye
+      pfsensible.core.pfsense_rule:
+        name: "allow DHCP replies -> {{ item.name }}"
+        action: pass
+        interface: "{{ item.iface }}"
+        ipprotocol: inet
+        protocol: udp
+        source: DHCP_SERVERS
+        source_port: "67"
+        destination: "{{ item.net }}"
+        destination_port: "67"
+        state: present
+      loop: "{{ vnet_configs | selectattr('dhcp') | list }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    # 2) la reponse sort de Kea : a l'entree de SERVICES, vers chaque vnet relaye
+    - name: Reponses DHCP a la sortie de SERVICES vers les vnets relayes
+      pfsensible.core.pfsense_rule:
+        name: "allow DHCP replies services -> {{ item.name }}"
+        action: pass
+        interface: "{{ vnet_configs | selectattr('role', 'equalto', 'services') | map(attribute='iface') | first }}"
+        ipprotocol: inet
+        protocol: udp
+        source: DHCP_SERVERS
+        source_port: "67"
+        destination: "{{ item.net }}"
+        destination_port: "67"
+        state: present
+      loop: "{{ vnet_configs | selectattr('dhcp') | list }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    # --- PHASE 7 : flux inter-vnets de la matrice ---
+    - name: Autoriser les flux inter-vnets de la matrice
+      pfsensible.core.pfsense_rule:
+        name: "allow {{ item.0.name }} -> {{ item.1 }}"
+        action: pass
+        interface: "{{ item.0.iface }}"
+        ipprotocol: inet
+        protocol: any
+        source: "{{ item.0.net }}"
+        destination: "{{ item.1 }}"
+        state: present
+      loop: "{{ vnet_configs | subelements('allow_to') }}"
+      loop_control:
+        label: "{{ item.0.name }} -> {{ item.1 }}"
+
+    # --- PHASE 8 : ACL des cellules (Traffic, VPN...) ---
+    # Perimetre cible : toutes les regles pfSense des cellules sont posees ici, pour qu'une reinstallation
+    # complete depuis ce depot les restaure. Decommenter quand une cellule livre ses regles
+    # (voir cells_rules.yml, qui est vide tant qu'aucune cellule n'a livre).
+    # - name: ACL des cellules
+    #   ansible.builtin.include_tasks: cells_rules.yml

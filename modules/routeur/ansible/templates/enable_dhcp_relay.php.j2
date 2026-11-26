@@ -1,0 +1,43 @@
+<?php
+require_once("config.inc");
+require_once("services.inc");
+
+global $config;
+
+// Identifiant pfSense (wan, lan, optN) d'une interface a partir de sa description
+function if_id_by_descr($descr) {
+    global $config;
+    foreach ($config['interfaces'] as $id => $if) {
+        if (isset($if['descr']) && $if['descr'] === $descr) {
+            return $id;
+        }
+    }
+    return null;
+}
+
+// Downstream : les vnets qui ont un pool DHCP dans Kea (dont IAAS). Pas services (serveurs DHCP), pas gestion
+// (DHCP assure par le bastion unique d'emilia pour les routeurs eux-memes).
+$descrs = [
+{% for item in vnet_configs if item.dhcp %}
+    '{{ item.iface }}',
+{% endfor %}
+];
+$ids = [];
+foreach ($descrs as $d) {
+    $id = if_id_by_descr($d);
+    if ($id !== null) {
+        $ids[] = $id;
+    }
+}
+
+// pfSense stocke la liste des interfaces et des serveurs en chaines separees par des virgules
+$config['dhcrelay']['enable'] = true;
+$config['dhcrelay']['interface'] = implode(',', $ids);
+// Upstream : les Kea des svc-net dans le vnet services (le standby et les backups ne repondent pas)
+$config['dhcrelay']['server'] = '{{ dhcp_server_ip }}';
+// agentoption : sa simple presence l'active, on la supprime
+unset($config['dhcrelay']['agentoption']);
+
+write_config("DHCP Relay active");
+services_dhcrelay_configure();
+?>
